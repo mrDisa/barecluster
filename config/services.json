@@ -1,0 +1,15 @@
+{
+  "demo": {
+    "replicas": 3,
+    "launch": {
+      "executable": "/opt/barecluster/barecluster",
+      "args": ["workload"]
+    },
+    "autoscale": {
+      "enabled": false,
+      "min": 1,
+      "max": 6,
+      "target_inflight": 2
+    }
+  }
+}

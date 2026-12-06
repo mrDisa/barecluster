@@ -1,0 +1,25 @@
+[Unit]
+Description=Barecluster host agent
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=barecluster
+Group=barecluster
+EnvironmentFile=/etc/barecluster/agent.env
+ExecStart=/opt/barecluster/barecluster agent -id ${NODE_ID} -listen ${LISTEN} -advertise ${ADVERTISE} -controller ${CONTROLLER} -allow-executable /opt/barecluster/barecluster
+Restart=always
+RestartSec=2
+KillMode=control-group
+TimeoutStopSec=20
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

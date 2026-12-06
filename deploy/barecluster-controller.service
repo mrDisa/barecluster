@@ -1,0 +1,26 @@
+[Unit]
+Description=Barecluster controller, discovery and gateway
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=barecluster
+Group=barecluster
+EnvironmentFile=/etc/barecluster/controller.env
+ExecStart=/opt/barecluster/barecluster controller -listen ${LISTEN} -state /var/lib/barecluster-controller/state.json -bootstrap /etc/barecluster/services.json
+Restart=always
+RestartSec=2
+TimeoutStopSec=15
+StateDirectory=barecluster-controller
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
