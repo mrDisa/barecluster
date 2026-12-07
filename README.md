@@ -56,6 +56,7 @@ curl --fail 'http://127.0.0.1:8080/proxy/demo/work?ms=100'
 
 ## Документы для сдачи
 
+- [Локальный стенд из трёх Ubuntu-ВМ на Mac](docs/LOCAL-VM-LAB.md) — make vm-up, make vm-test, make vm-status
 - [Развёртывание на 2–3 Linux ВМ](docs/DEPLOYMENT.md)
 - [Сценарии демонстрации преподавателю](docs/DEMO.md)
 - [Архитектура, API и ограничения](docs/ARCHITECTURE.md)
