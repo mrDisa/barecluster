@@ -78,24 +78,55 @@ def ip(name):
 
 
 def deploy(name, index):
+    controller = index == 1
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode='w') as t:
-        for path in [ROOT / 'deploy', ROOT / 'config']:
-            t.add(path, arcname=path.name)
-        t.add(ROOT / 'dist/barecluster-linux-arm64', arcname='dist/barecluster-linux-arm64')
+    with tarfile.open(fileobj=buffer, mode='w') as archive:
+        archive.add(ROOT / 'deploy', arcname='deploy')
+        if controller:
+            archive.add(ROOT / 'config', arcname='config')
+        archive.add(ROOT / 'dist/barecluster-linux-arm64', arcname='dist/barecluster-linux-arm64')
     vm(name, 'mkdir -p /tmp/barecluster-install && tar -xf - -C /tmp/barecluster-install', buffer.getvalue())
+    if controller:
+        setup = """set -eu
+systemctl disable --now barecluster-agent 2>/dev/null || true
+cd /tmp/barecluster-install
+sh deploy/install.sh controller dist/barecluster-linux-arm64
+"""
+        setup += "cat > /etc/barecluster/controller.env <<'ENV'\n" + f'CLUSTER_TOKEN={TOKEN}\nLISTEN=0.0.0.0:8080\nENV\n'
+        setup += """chmod 600 /etc/barecluster/controller.env
+# Remove the retired co-located agent from this managed lab's desired state.
+if [ -f /var/lib/barecluster-controller/state.json ]; then
+ systemctl stop barecluster-controller
+ python3 - <<'MIGRATE'
+import json, os
+p='/var/lib/barecluster-controller/state.json'
+with open(p) as f: state=json.load(f)
+state.get('nodes',{}).pop('node1',None)
+tmp=p+'.migration'
+with open(tmp,'w') as f: json.dump(state,f)
+os.chmod(tmp,0o600)
+import pwd
+u=pwd.getpwnam('barecluster');os.chown(tmp,u.pw_uid,u.pw_gid)
+os.replace(tmp,p)
+MIGRATE
+fi
+systemctl enable --now barecluster-controller
+"""
+        vm(name, 'sudo sh -s', setup.encode())
+        emit(f'Deployed controller on {name} ({ip(name)})')
+        return
     controller_ip = ip(NAMES[0])
-    setup = '''set -eu
+    setup = """set -eu
+systemctl disable --now barecluster-controller 2>/dev/null || true
+# Clean only artifacts left by the former lab installer on these dedicated workers.
+rm -rf /tmp/barecluster-install/config
+rm -f /etc/barecluster/services.json
 cd /tmp/barecluster-install
 sh deploy/install.sh agent dist/barecluster-linux-arm64
-'''
-    if index == 1:
-        setup += 'sh deploy/install.sh controller dist/barecluster-linux-arm64\n'
+"""
     setup += "cat > /etc/barecluster/agent.env <<'ENV'\n" + (
         f'CLUSTER_TOKEN={TOKEN}\nNODE_ID=node{index}\nLISTEN={ip(name)}:9091\n'
         f'ADVERTISE=http://lima-{name}.internal:9091\nCONTROLLER={CTRL}\n') + 'ENV\nchmod 600 /etc/barecluster/agent.env\n'
-    if index == 1:
-        setup += "cat > /etc/barecluster/controller.env <<'ENV'\n" + f'CLUSTER_TOKEN={TOKEN}\nLISTEN=0.0.0.0:8080\nENV\nchmod 600 /etc/barecluster/controller.env\n'
     # Persist a narrowly scoped filter across VM reboots. No host firewall changes.
     setup += '''if ! command -v iptables >/dev/null; then
   apt-get update -qq
@@ -138,11 +169,9 @@ systemctl daemon-reload
 systemctl enable --now barecluster-firewall
 systemctl restart barecluster-firewall
 '''
-    if index == 1:
-        setup += 'systemctl enable --now barecluster-controller\n'
     setup += 'systemctl enable --now barecluster-agent\nsystemctl restart barecluster-agent\n'
     vm(name, 'sudo sh -s', setup.encode())
-    emit(f'Deployed systemd services on {name} ({ip(name)})')
+    emit(f'Deployed agent on {name} ({ip(name)})')
 
 
 def inventory():
@@ -151,9 +180,10 @@ def inventory():
         try:
             data = vm(name, "python3 -c 'import json,platform,pathlib;print(json.dumps({\"hostname\":platform.node(),\"kernel\":platform.release(),\"arch\":platform.machine(),\"boot_id\":pathlib.Path(\"/proc/sys/kernel/random/boot_id\").read_text().strip(),\"os\":pathlib.Path(\"/etc/os-release\").read_text()}))'")
             v = json.loads(data)
-            v.update(name=name, node='node' + str(i + 1), ip=ip(name), cpus=1, memory_mib=1024, disk_gib=8)
+            v.update(name=name, role='controller' if i == 0 else 'agent', node=None if i == 0 else 'node' + str(i + 1), ip=ip(name), cpus=1, memory_mib=1024, disk_gib=8)
             info.append(v)
-            detail = vm(name, 'sudo systemctl --no-pager status barecluster-agent; sudo ss -lntp; sudo iptables -S BARECLUSTER_AGENT')
+            unit = 'barecluster-controller' if i == 0 else 'barecluster-agent'
+            detail = vm(name, 'sudo systemctl --no-pager status '+unit+'; sudo ss -lntp'+('' if i == 0 else '; sudo iptables -S BARECLUSTER_AGENT'))
             (EVIDENCE / (name + '-services.txt')).write_text(detail)
         except RuntimeError:
             continue
@@ -232,29 +262,29 @@ def test():
         emit('PASS ' + label + ': ' + note)
     with Tunnel() as t:
         t.api('/services/demo', 'PUT', {'replicas':3, 'launch': LAUNCH})
-        s=t.wait(healthy(3), 'default');capture('default-start',s,'3 healthy replicas across vm1/vm2')
+        s=t.wait(healthy(3), 'default');capture('default-start',s,'3 healthy replicas on worker vm2; vm1 is controller only')
         t.api('/services/demo/scale','POST',{'replicas':5})
         capture('scale-up',t.wait(healthy(5),'scale up'),'5 healthy replicas')
         t.api('/services/demo/scale','POST',{'replicas':2})
         s=t.wait(healthy(2),'scale down');capture('scale-down',s,'2 healthy replicas')
+        start_vm(NAMES[2]);deploy(NAMES[2],3)
+        t.api('/services/demo/scale','POST',{'replicas':6})
+        s=t.wait(lambda s:healthy(6)(s) and len(s['nodes'])==2 and all(n['online'] and len(n['replicas'])==3 for n in s['nodes']),'new host balance')
+        capture('third-vm',s,'new worker vm3 introduced; 6 replicas distributed 3+3')
         victim=next(r for n in s['nodes'] if n['id']=='node2' for r in n['replicas'])
         vm(NAMES[1],f"sudo kill -9 {victim['pid']}")
-        s=t.wait(lambda s:healthy(2)(s) and victim['id'] not in ids(s),'process recovery')
+        s=t.wait(lambda s:healthy(6)(s) and victim['id'] not in ids(s),'process recovery')
         capture('workload-crash',s,'SIGKILL workload on vm2; new replica ID')
         emit('Powering OFF the entire vm2 using limactl stop --force')
         run(['limactl','stop','-y','--force',NAMES[1]])
         stopped=json.loads(run(['limactl','list','--json',NAMES[1]]))
         assert stopped['status']=='Stopped'
         (EVIDENCE/'vm2-powered-off.json').write_text(json.dumps({k:stopped[k] for k in ('name','status','vmType','arch','cpus','memory')}))
-        s=t.wait(lambda s:healthy(2)(s) and any(n['id']=='node2' and not n['online'] for n in s['nodes']),'host recovery')
-        capture('vm-poweroff',s,'vm2 is Stopped; replicas recovered on vm1')
+        s=t.wait(lambda s:healthy(6)(s) and any(n['id']=='node2' and not n['online'] for n in s['nodes']),'host recovery')
+        capture('vm-poweroff',s,'vm2 is Stopped; replicas recovered on vm3')
         start_vm(NAMES[1])
-        s=t.wait(lambda s:healthy(2)(s) and any(n['id']=='node2' and n['online'] and len(n['replicas'])==1 for n in s['nodes']),'node return')
-        capture('vm-return',s,'vm2 restarted; systemd agent recovered and replicas balanced')
-        start_vm(NAMES[2]);deploy(NAMES[2],3)
-        t.api('/services/demo/scale','POST',{'replicas':6})
-        s=t.wait(lambda s:healthy(6)(s) and len(s['nodes'])==3 and all(n['online'] and len(n['replicas'])==2 for n in s['nodes']),'new host balance')
-        capture('third-vm',s,'third Ubuntu VM introduced; 6 replicas distributed 2+2+2')
+        s=t.wait(lambda s:healthy(6)(s) and all(n['online'] and len(n['replicas'])==3 for n in s['nodes']),'node return')
+        capture('vm-return',s,'vm2 restarted; agents recovered; balanced 3+3')
         seen={t.api('/proxy/demo/work?ms=1',auth=False)['replica_id'] for _ in range(18)}
         assert len(seen)==6
         try:
@@ -294,9 +324,16 @@ CHECK'''
         assert not errors,errors[:3]
         capture('autoscale-down',t.wait(healthy(2),'autoscale down',timeout=100),'after load stopped, replicas decreased to min=2')
         t.api('/services/demo','PUT',{'replicas':3,'launch':LAUNCH})
-        s=t.wait(lambda s:healthy(3)(s) and all(len(n['replicas'])==1 for n in s['nodes']),'final balanced state')
-        capture('ready-for-demo',s,'3 running Ubuntu VMs; one healthy replica per VM; autoscale disabled')
+        s=t.wait(lambda s:healthy(3)(s) and len(s['nodes'])==2 and sorted(len(n['replicas']) for n in s['nodes'])==[1,2],'final balanced state')
+        capture('ready-for-demo',s,'3 VMs: dedicated controller and 2 workers; 3 healthy replicas; autoscale disabled')
     info=inventory();assert len(info)==3
+    checks={}
+    for name in NAMES[1:]:
+        output=vm(name,"test ! -e /etc/barecluster/services.json && test ! -e /tmp/barecluster-install/config && test ! -e /var/lib/barecluster-controller/state.json && echo NO_WORKLOAD_CONFIG_FILES").strip()
+        assert output=='NO_WORKLOAD_CONFIG_FILES'
+        checks[name]=output
+    assert vm(NAMES[0],'systemctl is-active barecluster-agent || true').strip()=='inactive'
+    (EVIDENCE/'config-placement.json').write_text(json.dumps(checks,indent=2))
     emit(f'Completed {len(results)} VM scenarios; final state is ready for demonstration')
 
 
